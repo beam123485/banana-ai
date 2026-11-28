@@ -558,6 +558,26 @@ const LIVE_YOLO = 'yolo_coco.onnx';  // YOLOv8n ตัวเล็ก ใช้�
 const VERIFIER_FILE = 'banana_verifier.onnx', VERIFIER_CFG = 'verifier_config.json';   // ตัวตรวจสอบว่ากรอบเป็นกล้วยจริงไหม (train_verifier.py) ไม่มีไฟล์ก็ใช้งานได้ตามปกติ
 const CNN_FILE = 'ripeness_cnn.onnx';  // CNN (YOLOv8s-cls) เทรนเองจาก train_cnn.py
 const CNN_SIZE = 224;
+// ===== "ถ้าไม่ใช่กล้วย แล้วเป็นอะไร?" (train_other.py) โหลดเฉพาะตอนต้องใช้ ไม่มีไฟล์ก็ใช้ COCO แบบเดิม =====
+const OTHER_FILE = 'other_cnn.onnx', OTHER_CFG = 'other_config.json';         // ผลไม้/ผักไทย ~28 ชนิด + อื่นๆ (เทรนเอง)
+const IMNET_FILE = 'imagenet_cls.onnx', IMNET_NAMES = 'imagenet_names.json';  // ImageNet 1,000 อย่าง (สำเร็จรูป)
+let idModels = null;
+function loadIdModels() {
+  const mk = f => ort.InferenceSession.create(f, {executionProviders: ['wasm']});
+  if (!idModels) idModels = Promise.all([
+    fetch(OTHER_CFG).then(r => r.ok ? r.json() : null).then(c => c ? mk(OTHER_FILE).then(s => ({s, c})) : null).catch(() => null),
+    fetch(IMNET_NAMES).then(r => r.ok ? r.json() : null).then(n => n ? mk(IMNET_FILE).then(s => ({s, n})) : null).catch(() => null)]);
+  return idModels;
+}
+async function identify() {   // ดูทั้งภาพ: {fruit} จากโมเดลผลไม้ไทย (มั่นใจ ≥60%), {imnet} จาก ImageNet (≥30%)
+  const [oth, imn] = await loadIdModels(), W = frame.width, H = frame.height, out = {};
+  const top = p => p.indexOf(Math.max(...p));
+  if (oth) { const p = await classify(oth.s, 0, 0, W, H), k = top(p);
+    if (k !== oth.c.other_index && k !== oth.c.banana_index && p[k] >= 0.6) out.fruit = {th: oth.c.th[k], en: oth.c.en[k], score: p[k]}; }
+  if (imn) { const p = await classify(imn.s, 0, 0, W, H), k = top(p), n = imn.n[k].replace(/_/g, ' ');
+    if (n !== 'banana' && p[k] >= 0.3) out.imnet = {th: n, en: n, score: p[k]}; }
+  return out;
+}
 // ผสมผล: CNN 80% + HSV/Logistic Regression 20% แล้วตรวจด้วยกฎสีเขียว + กฎกันทาย "งอม" เกินจริง
 // (ค่าเหล่านี้เลือกจากการทดสอบ: ชุด test 96.8%, ชุดจำลองแพ็กเกจ 93.6%, รูปจริง 34/35)
 const FUSE = {w_cnn: 0.8, green_to_unripe: 0.4, green_to_semi: 0.2, over_veto: 0.1, mixed_yellow: 0.3, mixed_cnn: 0.9, cnn_trust: 0.9, over_trust: 0.7};
@@ -1105,6 +1125,11 @@ async function analyze(fast = false) {
   for (const b of boxes) { const {prob, adjusted, cnn, hsv, cmap, days} = await ripeness(b.x1, b.y1, b.x2, b.y2), k = prob.indexOf(Math.max(...prob));
                            res.push({...b, prob, adjusted, cnn, hsv, cmap, days, name: stageName(prob, cnn)}); }
   res.sort((a, b) => a.x1 - b.x1);
+  if (notBanana) {   // ลำดับ: ผลไม้/ผักไทยที่เราเทรน -> วัตถุ COCO ที่ YOLO เห็นชัด -> ImageNet
+    const id = await identify().catch(() => ({}));
+    const k = notBanana.cls;
+    notBanana.label = id.fruit || (k !== null ? {th: COCO_TH[k], en: COCO_EN[k], score: notBanana.score} : id.imnet || null);
+  }
   return {res, fallback, notBanana};
 }
 
@@ -1150,10 +1175,10 @@ function showResults(res, fallback, notBanana = null) {
   lastShow = [res, fallback, notBanana];
   if (notBanana) {
     $('result').style.display = 'block'; if (!live) setStep(2);
-    const k = notBanana.cls;
+    const L = notBanana.label !== undefined ? notBanana.label : (notBanana.cls === null ? null : {th: COCO_TH[notBanana.cls], en: COCO_EN[notBanana.cls], score: notBanana.score});
     $('summary').innerHTML = '';
-    $('items').innerHTML = `<div class="nb"><b>${k === null ? T('ไม่พบกล้วยในภาพ', 'No banana found') : T('ไม่ใช่กล้วย', 'Not a banana')}</b>` +
-      `<p>${k === null ? T('ภาพนี้ไม่น่าจะมีกล้วย', 'This image doesn’t seem to contain a banana.') : T(`ภาพนี้ดูเหมือน “${COCO_TH[k]}” (มั่นใจ ${(notBanana.score*100).toFixed(0)}%) ไม่ใช่กล้วย`, `This looks like “${COCO_EN[k]}” (${(notBanana.score*100).toFixed(0)}% sure), not a banana.`)}</p>` +
+    $('items').innerHTML = `<div class="nb"><b>${L === null ? T('ไม่พบกล้วยในภาพ', 'No banana found') : T('ไม่ใช่กล้วย', 'Not a banana')}</b>` +
+      `<p>${L === null ? T('ภาพนี้ไม่น่าจะมีกล้วย', 'This image doesn’t seem to contain a banana.') : T(`คิดว่าเป็น “${L.th}” (มั่นใจ ${(L.score*100).toFixed(0)}%) ไม่ใช่กล้วย`, `Looks like “${L.en}” (${(L.score*100).toFixed(0)}% sure), not a banana.`)}</p>` +
       `<p class="sub">${T('ลองถ่ายใหม่ให้เห็นกล้วยชัดขึ้น หรือใช้ภาพที่มีกล้วยอยู่กลางภาพ', 'Try again with the banana clearly in view, near the middle of the photo.')}</p></div>`;
     $('warn').style.display = 'none'; $('warn').innerHTML = '';
     return;
